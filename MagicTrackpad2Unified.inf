@@ -1,0 +1,338 @@
+; MagicTrackpad2Unified.inf
+;
+; Unified driver package for Apple Magic Trackpad 2
+; Covers both USB (wired) and Bluetooth (wireless) connections
+; from a single driver store entry.
+;
+; === HOW THIS WORKS ===
+;
+; The Magic Trackpad 2 requires different driver components at different
+; layers of the Windows device stack depending on connection type:
+;
+;  WIRED (USB):
+;    USB\Vid_05ac&Pid_0265&MI_01  (Lightning cable)
+;    USB\Vid_05ac&Pid_0324&MI_01  (USB-C cable)
+;    -> AmtPtpDeviceUsbUm.dll (UMDF2 user-mode driver)
+;       Handles USB HID enumeration, parses Apple multitouch packets,
+;       presents a Precision Touch Panel (PTP) HID device to Windows.
+;
+;  BLUETOOTH — lower layer (BTHENUM):
+;    BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265
+;    -> ApplePrecisionTrackpadBluetooth.sys (KMDF kernel-mode driver)
+;       Sits at the Bluetooth HID profile layer. CRITICAL: this is the
+;       component that sends the vendor feature report activation sequence
+;       to wake the trackpad from its default "dumb" BT HID mode into
+;       full multitouch mode. Without this, Col01 receives no touch data.
+;
+;  BLUETOOTH — upper layer (HID collections):
+;    HID\{00001124...}_PID&0265&Col01  (touch data collection)
+;    -> AmtPtpHidFilter.sys (KMDF kernel-mode HID miniport filter)
+;       Receives the activated multitouch data from the BTHENUM layer,
+;       translates it into PTP format, and exposes it to Windows input.
+;    HID\{00001124...}_PID&0265&Col02  (auxiliary collection)
+;    -> Null device (no driver needed, suppresses "unknown device" popup)
+;
+; === SIGNING NOTES ===
+;
+; This INF references a new catalog (MagicTrackpad2Unified.cat) that must
+; cover this INF file. The individual .sys and .dll binaries are already
+; PE-signed by their original authors and are validated independently.
+;
+; To install without WHQL signing (development/personal use):
+;   bcdedit /set testsigning on   (then reboot)
+;   pnputil /add-driver MagicTrackpad2Unified.inf /install
+;
+; To install via Driver Store Explorer (Rapr.exe): add the folder
+; containing this INF and all referenced binaries, then "Add Driver".
+;
+; === REQUIRED FILES IN SAME FOLDER AS THIS INF ===
+;
+;   MagicTrackpad2Unified.cat         (new catalog covering this INF)
+;   AmtPtpDeviceUsbUm.dll             (from Bingxing's AmtPtp package)
+;   ApplePrecisionTrackpadBluetooth.sys (from Apple Boot Camp BT package)
+;   AmtPtpHidFilter.sys               (from Bingxing's AmtPtp package)
+;   AmtPtpDevice.cat                  (original catalog, validates AmtPtp binaries)
+;   ApplePrecisionTrackpadBluetooth.cat (original catalog, validates BT sys)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ManufacturerName%
+CatalogFile = MagicTrackpad2Unified.cat
+DriverVer   = 05/03/2025,1.0.0.0
+PnpLockdown = 1
+
+; -----------------------------------------------------------------------
+; Destination directories
+;
+; Dir 13 = driver store package directory (recommended for modern drivers,
+;          used by Bingxing's AmtPtp package). Files installed here are
+;          referenced by full path from the driver store, not copied to
+;          System32\drivers, which avoids conflicts between packages.
+; Dir 12 = %windir%\System32\drivers (legacy, used by Apple BT driver).
+;          We use 13 for everything here for consistency and correctness.
+; -----------------------------------------------------------------------
+
+[DestinationDirs]
+DefaultDestDir          = 13
+UsbUmDrivers_Dir        = 13
+BtSysDrivers_Dir        = 13
+HidFilterDrivers_Dir    = 13
+
+; -----------------------------------------------------------------------
+; Source disk declarations
+; All files ship in the same folder as this INF (disk 1).
+; -----------------------------------------------------------------------
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AmtPtpDeviceUsbUm.dll              = 1,,
+ApplePrecisionTrackpadBluetooth.sys = 1,,
+AmtPtpHidFilter.sys                = 1,,
+
+; -----------------------------------------------------------------------
+; Device list — Magic Trackpad 2 only
+; -----------------------------------------------------------------------
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+
+; --- USB (wired) --------------------------------------------------------
+; Magic Trackpad 2, Lightning-to-USB cable (original)
+%MT2_USB.DeviceDesc%    = MT2_UsbUm_Install, USB\Vid_05ac&Pid_0265&MI_01
+
+; Magic Trackpad 2, USB-C cable
+%MT2_USBC.DeviceDesc%   = MT2_UsbUm_Install, USB\Vid_05ac&Pid_0324&MI_01
+
+; --- Bluetooth lower layer (BTHENUM) ------------------------------------
+; Handles BT profile activation. Must bind here so the BT init sequence
+; fires before the HID collections (Col01/Col02) are enumerated.
+%MT2_BT.DeviceDesc%     = MT2_BtSys_Device, BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265
+
+; --- Bluetooth upper layer (HID collections) ----------------------------
+; Col01 = primary multitouch collection — receives PTP-translated data
+%MT2_BtFilter.DeviceDesc%   = MT2_BtFilter_Device, HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01
+
+; Col02 = auxiliary/battery collection — suppress with null device
+%MT2_BtNull.DeviceDesc%     = MT2_BtNull_Device,   HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col02
+
+
+; =======================================================================
+; SECTION A: USB (wired) install — AmtPtpDeviceUsbUm.dll (UMDF2)
+;
+; This is a user-mode driver framework (UMDF2) driver. It attaches via
+; WUDFRd.sys reflector and exposes a virtual HID device using mshidumdf.
+; UmdfDispatcher=NativeUSB gives it direct access to the USB pipe for
+; feature report reads/writes (haptics, config).
+; =======================================================================
+
+[MT2_UsbUm_Install.NT]
+CopyFiles = UsbUmDrivers_Dir
+
+[UsbUmDrivers_Dir]
+AmtPtpDeviceUsbUm.dll
+
+[MT2_UsbUm_Install.NT.HW]
+AddReg = MT2_UsbUm_AddReg
+
+[MT2_UsbUm_AddReg]
+HKR,,"FriendlyName",,%MT2_USB_Friendly%
+; WUDFRd reflector is the lower filter that bridges kernel↔user mode
+HKR,,"LowerFilters",0x00010008,"WUDFRd"
+
+[MT2_UsbUm_Install.NT.Services]
+; mshidumdf.sys = the in-box HID minidriver for UMDF devices
+; Flag 0x000001fa = SPSVCINST_ASSOCSERVICE | SPSVCINST_NOCLOBBER_STARTTYPE
+;                   | SPSVCINST_NOCLOBBER_ERRORCONTROL | SPSVCINST_STARTSERVICE
+AddService = mshidumdf, 0x000001fa, MSHIDUMDF_ServiceInstall
+; WUDFRd = reflector service (filter, not primary service)
+AddService = WUDFRd,    0x000001f8, WUDFRD_ServiceInstall
+
+[MT2_UsbUm_Install.NT.Wdf]
+; NativeUSB gives UMDF driver direct USB I/O (needed for feature reports)
+UmdfDispatcher              = NativeUSB
+UmdfService                 = AmtPtpDeviceUsbUm, AmtPtpDeviceUsbUm_UmdfInstall
+UmdfServiceOrder            = AmtPtpDeviceUsbUm
+UmdfKernelModeClientPolicy  = AllowKernelModeClients
+UmdfFileObjectPolicy        = AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction     = Copy
+UmdfFsContextUsePolicy      = CanUseFsContext2
+UmdfHostPriority            = PriorityHigh
+
+[AmtPtpDeviceUsbUm_UmdfInstall]
+UmdfLibraryVersion = 2.15.0
+ServiceBinary      = %13%\AmtPtpDeviceUsbUm.dll
+
+[MSHIDUMDF_ServiceInstall]
+ServiceType   = 1    ; SERVICE_KERNEL_DRIVER
+StartType     = 3    ; SERVICE_DEMAND_START
+ErrorControl  = 1    ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\mshidumdf.sys
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+
+; =======================================================================
+; SECTION B: Bluetooth lower layer — ApplePrecisionTrackpadBluetooth.sys
+;
+; This KMDF kernel driver installs at the BTHENUM device level, below
+; the HID class driver. It is responsible for the BT activation sequence:
+; sending vendor feature reports to the trackpad on connect to switch it
+; from basic BT HID mode to full Apple multitouch mode.
+;
+; Without this layer, the HID filter (Col01) receives no touch data.
+;
+; Include/Needs from hidbth.inf brings in the standard Bluetooth HID
+; profile infrastructure that this driver sits alongside.
+; =======================================================================
+
+[MT2_BtSys_Device.NT]
+Include    = hidbth.inf
+Needs      = HIDBTH_Inst.NT
+CopyFiles  = BtSysDrivers_Dir
+
+[BtSysDrivers_Dir]
+ApplePrecisionTrackpadBluetooth.sys
+
+[MT2_BtSys_Device.NT.HW]
+AddReg = MT2_BtSys_AddReg
+
+[MT2_BtSys_AddReg]
+; Install BT sys as a lower filter on the BTHENUM device.
+; REG_MULTI_SZ replace (0x00010000) — sets the full filter list.
+HKR,,"LowerFilters",        0x00010000, "ApplePrecisionTrackpadBluetooth"
+; Disable reset notification and enhanced PM — these interfere with the
+; vendor init sequence on reconnect (same values as original Apple INF).
+HKR,,"DeviceResetNotificationEnabled",  0x00010001, 0
+HKR,,"EnhancedPowerManagementEnabled",  0x00010001, 0
+
+[MT2_BtSys_Device.NT.Services]
+Include    = hidbth.inf
+Needs      = HIDBTH_Inst.NT.Services
+AddService = ApplePrecisionTrackpadBluetooth,, MT2_BtSys_Service_Inst
+
+[MT2_BtSys_Service_Inst]
+DisplayName   = %MT2_BtSys.SVCDESC%
+ServiceType   = 1    ; SERVICE_KERNEL_DRIVER
+StartType     = 3    ; SERVICE_DEMAND_START
+ErrorControl  = 1    ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\ApplePrecisionTrackpadBluetooth.sys
+
+[MT2_BtSys_Device.NT.Wdf]
+KmdfService = ApplePrecisionTrackpadBluetooth, MT2_BtSys_Wdf
+
+[MT2_BtSys_Wdf]
+KmdfLibraryVersion = 1.15
+
+
+; =======================================================================
+; SECTION C: Bluetooth upper layer Col01 — AmtPtpHidFilter.sys
+;
+; This KMDF HID miniport filter installs on the HID collection device
+; (Col01) that Windows enumerates after the BTHENUM driver activates
+; multitouch. It intercepts HID I/O, translates Apple's raw touch report
+; format into Windows Precision Touch Panel (PTP) format, and surfaces
+; it to Windows as a proper precision touchpad.
+;
+; mshidkmdf.sys is the in-box HID KMDF minidriver that AmtPtpHidFilter
+; stacks below as a lower filter.
+; =======================================================================
+
+[MT2_BtFilter_Device.NT]
+CopyFiles = HidFilterDrivers_Dir
+
+[HidFilterDrivers_Dir]
+AmtPtpHidFilter.sys
+
+[MT2_BtFilter_Device.NT.HW]
+AddReg = MT2_BtFilter_AddReg
+
+[MT2_BtFilter_AddReg]
+HKR,,"FriendlyName",, %MT2_BtFilter_Friendly%
+; Append AmtPtpHidFilter as a lower filter on the HID collection device.
+; 0x00010008 = REG_MULTI_SZ | FLG_ADDREG_APPEND (appends, doesn't replace)
+HKR,,"LowerFilters", 0x00010008, "AmtPtpHidFilter"
+
+[MT2_BtFilter_Device.NT.Services]
+AddService = AmtPtpHidFilter,, MT2_BtFilter_Service_Inst
+; mshidkmdf is the primary/associated service for HID KMDF devices
+AddService = mshidkmdf, %SPSVCINST_ASSOCSERVICE%, MSHIDKMDF_Service_Inst
+
+[MT2_BtFilter_Service_Inst]
+DisplayName   = %MT2_BtFilter.SVCDESC%
+ServiceType   = 1    ; SERVICE_KERNEL_DRIVER
+StartType     = 3    ; SERVICE_DEMAND_START
+ErrorControl  = 1    ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AmtPtpHidFilter.sys
+
+[MT2_BtFilter_Device.NT.Wdf]
+KmdfService = AmtPtpHidFilter, MT2_BtFilter_Wdf
+
+[MT2_BtFilter_Wdf]
+KmdfLibraryVersion = 1.15
+
+[MSHIDKMDF_Service_Inst]
+ServiceType   = 1    ; SERVICE_KERNEL_DRIVER
+StartType     = 3    ; SERVICE_DEMAND_START
+ErrorControl  = 1    ; SERVICE_ERROR_NORMAL
+ServiceBinary = %10%\System32\Drivers\mshidkmdf.sys
+
+
+; =======================================================================
+; SECTION D: Bluetooth Col02 null device
+;
+; Col02 is an auxiliary HID collection (battery/aux services) that the
+; trackpad exposes over BT. We don't need to drive it, but Windows will
+; show a "driver not found" warning if nothing claims it. Installing a
+; null device (no service) silently suppresses that.
+; =======================================================================
+
+[MT2_BtNull_Device]
+; Intentionally empty — no files, no services needed.
+
+[MT2_BtNull_Device.Services]
+; Flag 2 = SPSVCINST_ASSOCSERVICE with empty name = null primary service.
+AddService = ,2
+
+
+; =======================================================================
+; String table
+; =======================================================================
+
+[Strings]
+; Control values (not localised)
+REG_MULTI_SZ            = 0x00010000
+SPSVCINST_ASSOCSERVICE  = 0x00000002
+
+; Provider / package identity
+ManufacturerName        = "Fierin & Claude"
+DiskName                = "Magic Trackpad 2 Unified Driver"
+
+; Device descriptions (shown in Device Manager)
+MT2_USB.DeviceDesc      = "Apple Magic Trackpad 2 (USB)"
+MT2_USBC.DeviceDesc     = "Apple Magic Trackpad 2 (USB-C)"
+MT2_BT.DeviceDesc       = "Apple Magic Trackpad 2 (Bluetooth)"
+MT2_BtFilter.DeviceDesc = "Apple Magic Trackpad 2 (Bluetooth PTP Filter)"
+MT2_BtNull.DeviceDesc   = "Apple Magic Trackpad 2 (Bluetooth Auxiliary)"
+
+; Friendly names (shown in control panel and device properties)
+MT2_USB_Friendly        = "Apple Magic Trackpad 2"
+MT2_BtFilter_Friendly   = "Apple Magic Trackpad 2"
+
+; Service descriptions
+MT2_BtSys.SVCDESC       = "Apple Magic Trackpad 2 Bluetooth Service"
+MT2_BtFilter.SVCDESC    = "Apple Magic Trackpad 2 HID Filter Service"
+
+; In-box driver display name
+WudfRdDisplayName       = "Windows Driver Foundation - User-mode Driver Framework Reflector"
